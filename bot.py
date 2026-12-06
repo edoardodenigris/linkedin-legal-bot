@@ -26,7 +26,7 @@ from profiles import KEEP_IN_BOILERPLATE, LOCATIONS, PROFILES
 # =====================================================================
 # CONFIG GENERALE
 # =====================================================================
-VERSION = "6.4 (no doppioni)"
+VERSION = "6.5 (profilo Andrea)"
 TIME_WINDOW_SEC = 7200          # offerte delle ultime 2h (con dedup copre i ritardi)
 SEARCH_PAUSE_SEC = (3, 5)       # pausa casuale tra una ricerca e l'altra (secondi)
 # Rotazione: ogni giro fa META' delle ricerche (alternando), quindi ogni ricerca gira
@@ -361,7 +361,12 @@ def persist(seen: set) -> None:
 def run_profile(profile: dict, seen: set) -> tuple[int, int, dict]:
     """Ritorna (ricerche ok, ricerche totali, statistiche)."""
     name = profile["name"]
-    chat_ids = env_list(profile["chat_env"]) or DEFAULT_CHAT_IDS
+    chat_ids = env_list(profile["chat_env"])
+    if not chat_ids:
+        if profile.get("own_chat_only"):
+            print(f"\n=== {name}: saltato, manca il Secret {profile['chat_env']}")
+            return 0, 0, {}
+        chat_ids = DEFAULT_CHAT_IDS
     profile_text = os.environ.get(profile["profile_env"], "").strip()
     ai_on = bool(ANTHROPIC_API_KEY and profile_text)
 
