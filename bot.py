@@ -10,6 +10,7 @@ Per ogni profilo definito in profiles.py, a ogni esecuzione:
   6. le manda su Telegram e ricorda quelle gia' viste.
 """
 import json
+import random
 import os
 import re
 import sys
@@ -25,9 +26,13 @@ from profiles import KEEP_IN_BOILERPLATE, LOCATIONS, PROFILES
 # =====================================================================
 # CONFIG GENERALE
 # =====================================================================
-VERSION = "6.0 (AI tool-use)"
+VERSION = "6.3 (tempo massimo per giro)"
 TIME_WINDOW_SEC = 7200          # offerte delle ultime 2h (con dedup copre i ritardi)
-SEARCH_PAUSE_SEC = 2            # pausa tra una ricerca e l'altra
+SEARCH_PAUSE_SEC = (3, 5)       # pausa casuale tra una ricerca e l'altra (secondi)
+# Rotazione: ogni giro fa META' delle ricerche (alternando), quindi ogni ricerca gira
+# ogni 30 minuti. Con la finestra di 2 ore non si perde nessun annuncio, e il carico
+# su LinkedIn si dimezza.
+ROTATION_GROUPS = 2
 MAX_DETAILS_PER_PROFILE = 40    # tetto pagine dettaglio per profilo per esecuzione
 AI_MODEL = "claude-haiku-5-5"
 AI_MAX_CALLS_PER_PROFILE = 20   # tetto di sicurezza sui costi
@@ -60,10 +65,26 @@ HEADERS = {
 SEARCH_URL = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
 DETAIL_URL = "https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{}"
 AI_STATE = {"spent": 0.0, "out_of_credit": False}
+# Tetto di durata: il giro deve finire prima che parta il successivo (ogni 15 min).
+# Superato il tetto smette di fare richieste e salva: il resto lo fa il giro dopo.
+RUN_BUDGET_SEC = 9 * 60
+RUN_START = time.time()
+
+
+RUN_FLAGS = {"incomplete": False}
+
+
+def out_of_time() -> bool:
+    if time.time() - RUN_START > RUN_BUDGET_SEC:
+        RUN_FLAGS["incomplete"] = True
+        return True
+    return False
 # Interruttore: dopo N ricerche fallite di fila considero LinkedIn "bloccato" e smetto
 # di insistere per questo giro (evita esecuzioni lunghissime fatte solo di tentativi)
-MAX_CONSECUTIVE_FAILS = 5
-LI_STATE = {"consecutive_fails": 0, "tripped": False}
+MAX_FAILS_PER_RUN = 4           # dopo 4 errori in un giro, smetto e metto in pausa
+LI_STATE = {"fails": 0, "tripped": False}
+# Pausa dopo un blocco: 30 min, poi 60, 120, 180 max (si azzera al primo giro buono)
+PAUSE_STEPS_MIN = [30, 60, 120, 180]
 
 
 def env_list(name: str) -> list[str]:
@@ -75,28 +96,36 @@ DEFAULT_CHAT_IDS = env_list("TELEGRAM_CHAT_ID")
 
 # ---------------------------------------------------------------- HTTP
 def get(url: str) -> requests.Response | None:
-    """GET con retry e backoff su 429/5xx."""
-    for attempt in range(3):
+    """GET verso LinkedIn. Su 429 (troppe richieste) NON insiste: insistere peggiora il blocco.
+    Su 5xx riprova una sola volta dopo una breve pausa."""
+    for attempt in range(2):
         try:
-            r = requests.get(url, headers=HEADERS, timeout=20)
+            r = requests.get(url, headers=HEADERS, timeout=10)
         except requests.RequestException as e:
             print(f"[warn] {e}")
             r = None
         if r is not None and r.status_code == 200:
             return r
         code = r.status_code if r is not None else "ERR"
-        print(f"[warn] HTTP {code} su {url[:100]}… (tentativo {attempt + 1})")
-        if r is not None and r.status_code in (400, 404):
+        print(f"[warn] HTTP {code} su {url[:100]}…")
+        if r is not None and r.status_code in (400, 404, 429):
             return None
-        time.sleep(10 * (attempt + 1))
+        time.sleep(5)
     return None
 
 
 # ---------------------------------------------------------------- SEARCH
+WINDOW = {"sec": TIME_WINDOW_SEC, "slot": 0}
+
+
+def time_window() -> int:
+    return WINDOW["sec"]
+
+
 def search(keyword: str, loc_key: str, extra: dict) -> tuple[list[dict], bool]:
     loc = LOCATIONS[loc_key]
     params = {"keywords": keyword, **loc["params"], **extra,
-              "f_TPR": f"r{TIME_WINDOW_SEC}", "sortBy": "DD", "start": 0}
+              "f_TPR": f"r{time_window()}", "sortBy": "DD", "start": 0}
     r = get(f"{SEARCH_URL}?{urlencode(params)}")
     if r is None:
         return [], False
@@ -328,26 +357,29 @@ def run_profile(profile: dict, seen: set) -> tuple[int, int, dict]:
 
     found: dict[str, dict] = {}
     ok = 0
-    for kw, loc_key in profile["searches"]:
-        if LI_STATE["tripped"]:
+    slot = WINDOW["slot"]
+    searches = profile["searches"][slot::ROTATION_GROUPS]
+    for kw, loc_key in searches:
+        if LI_STATE["tripped"] or out_of_time():
             break
         jobs, success = search(kw, loc_key, profile["extra_params"])
         ok += success
-        LI_STATE["consecutive_fails"] = 0 if success else LI_STATE["consecutive_fails"] + 1
-        if LI_STATE["consecutive_fails"] >= MAX_CONSECUTIVE_FAILS:
-            LI_STATE["tripped"] = True
-            print(f"[warn] {MAX_CONSECUTIVE_FAILS} ricerche fallite di fila: LinkedIn sta "
-                  "bloccando, interrompo le ricerche per questo giro")
+        if not success:
+            LI_STATE["fails"] += 1
+            if LI_STATE["fails"] >= MAX_FAILS_PER_RUN:
+                LI_STATE["tripped"] = True
+                print(f"[warn] {MAX_FAILS_PER_RUN} ricerche fallite: LinkedIn sta limitando, "
+                      "interrompo e metto il bot in pausa")
         for j in jobs:
             prev = found.setdefault(j["id"], j)
             prev["remote"] = prev["remote"] or j["remote"]
             if not j.get("desc_check"):          # trovato anche da una ricerca "sicura"
                 prev.pop("desc_check", None)
-        time.sleep(SEARCH_PAUSE_SEC)
+        time.sleep(random.uniform(*SEARCH_PAUSE_SEC))
 
     key = lambda jid: f"{profile['key']}:{jid}"
     new = [j for jid, j in found.items() if key(jid) not in seen]
-    print(f"\n=== {name}: ricerche OK {ok}/{len(profile['searches'])} · "
+    print(f"\n=== {name}: ricerche OK {ok}/{len(searches)} (gruppo {slot + 1}/{ROTATION_GROUPS}) · "
           f"trovate {len(found)} · nuove {len(new)} · AI {'on' if ai_on else 'off'}")
 
     stats: dict[str, int] = {}
@@ -355,16 +387,19 @@ def run_profile(profile: dict, seen: set) -> tuple[int, int, dict]:
     for job in new:
         reason = profile["excluded"](job)
         if reason is None:
-            if details >= MAX_DETAILS_PER_PROFILE or LI_STATE["tripped"]:
+            if details >= MAX_DETAILS_PER_PROFILE or LI_STATE["tripped"] or out_of_time():
                 continue  # resta non vista: la valuto al prossimo giro
             details += 1
             if not fetch_detail(job):
+                LI_STATE["fails"] += 1          # anche i dettagli falliti contano per la pausa
+                if LI_STATE["fails"] >= MAX_FAILS_PER_RUN:
+                    LI_STATE["tripped"] = True
                 continue
             time.sleep(1.5)
             reason = profile["excluded"](job)
             if reason is None and job.get("desc_check") and not re.search(
                     job["desc_check"], job.get("description", ""), re.I):
-                reason = "remoto solo estero"
+                reason = "sede fuori zona"
         if reason is None:
             s, why = profile["relevance"](job, strip_boilerplate(job.get("description", "")))
             if s >= profile["min_score"]:
@@ -383,12 +418,26 @@ def run_profile(profile: dict, seen: set) -> tuple[int, int, dict]:
         stats[reason.split(" (")[0]] = stats.get(reason.split(" (")[0], 0) + 1
         seen.add(key(job["id"]))
     print(f"  dettagli {details} · chiamate AI {ai_calls} · esito {stats}")
-    return ok, len(profile["searches"]), stats
+    return ok, len(searches), stats
 
 
 def main() -> None:
     print(f"bot.py versione {VERSION}")
     state = load_state()
+    # in pausa dopo un blocco di LinkedIn? allora esco subito senza fare richieste
+    pause_left = state.get("pause_until", 0) - time.time()
+    if pause_left > 0:
+        print(f"In pausa per rate limit LinkedIn: riprendo tra {pause_left / 60:.0f} minuti")
+        return
+    # Finestra di ricerca: almeno 2 ore, ma se l'ultimo giro riuscito è più vecchio
+    # (notte, pausa per rate limit, GitHub fermo) la allargo per recuperare tutto. Max 24h.
+    # gruppo di ricerche di questo giro (alterna ogni 15 minuti); ogni gruppo ha il suo storico
+    WINDOW["slot"] = slot = int(time.time() // 900) % ROTATION_GROUPS
+    last_ok = state.get(f"last_ok_run_{slot}", state.get("last_ok_run", time.time()))
+    since_ok = time.time() - last_ok
+    WINDOW["sec"] = int(min(max(TIME_WINDOW_SEC, since_ok + 1800), 24 * 3600))
+    if WINDOW["sec"] > TIME_WINDOW_SEC:
+        print(f"Recupero: cerco annunci delle ultime {WINDOW['sec'] / 3600:.1f} ore")
     seen = set(state["seen"])
     tot_ok = tot = 0
     try:
@@ -404,17 +453,29 @@ def main() -> None:
                     "ad arrivare, ma senza voto AI. Ricarica su console.anthropic.com.",
                     DEFAULT_CHAT_IDS)
             state["ai_credit_warn"] = time.time()
-        # avviso solo se il blocco persiste: 4 giri bloccati di fila (~1 ora)
-        state["blocked_runs"] = state.get("blocked_runs", 0) + 1 if LI_STATE["tripped"] else 0
-        if state["blocked_runs"] >= 4 and time.time() - state.get("last_warn", 0) > 12 * 3600:
-            tg_send("⚠️ <b>Job bot</b>: LinkedIn blocca le ricerche da circa un'ora. "
-                    "Controlla i log su GitHub Actions.", DEFAULT_CHAT_IDS)
-            state["last_warn"] = time.time()
+        if LI_STATE["tripped"]:
+            # pausa crescente: 30 -> 60 -> 120 -> 180 minuti
+            lvl = min(state.get("pause_level", 0), len(PAUSE_STEPS_MIN) - 1)
+            state["pause_until"] = time.time() + PAUSE_STEPS_MIN[lvl] * 60
+            state["pause_level"] = lvl + 1
+            print(f"Pausa di {PAUSE_STEPS_MIN[lvl]} minuti per far calmare LinkedIn")
+            # avviso solo se il blocco dura da ore (dalla terza pausa in poi)
+            if state["pause_level"] >= 3 and time.time() - state.get("last_warn", 0) > 12 * 3600:
+                tg_send("⚠️ <b>Job bot</b>: LinkedIn limita le ricerche da qualche ora; "
+                        "il bot riprova da solo a intervalli crescenti.", DEFAULT_CHAT_IDS)
+                state["last_warn"] = time.time()
+        elif tot_ok and not RUN_FLAGS["incomplete"]:
+            state["pause_level"] = 0
+            state[f"last_ok_run_{slot}"] = time.time()
+        state.pop("blocked_runs", None)
         save_state(state)
+    if RUN_FLAGS["incomplete"]:
+        print(f"[warn] Raggiunto il tempo massimo di {RUN_BUDGET_SEC // 60} minuti: "
+              "il resto lo recupera il prossimo giro")
     print(f"\nRicerche OK {tot_ok}/{tot} · spesa AI stimata: questo giro "
           f"${AI_STATE['spent']:.4f} · totale ${state['ai_spent_usd']:.3f}")
-    if LI_STATE["tripped"]:
-        sys.exit(1)   # esecuzione segnata in rosso su GitHub: si vede subito che c'era un blocco
+    # un blocco temporaneo è gestito con la pausa: non serve segnare il giro in rosso
+
 
 
 if __name__ == "__main__":
