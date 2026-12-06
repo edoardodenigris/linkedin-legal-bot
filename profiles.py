@@ -105,7 +105,7 @@ DESC_DOMAIN = {
     "GDPR": r"gdpr",
     "data protection": r"data\s+protection",
     "privacy": r"privacy",
-    "231": r"(modello|d\.?\s?lgs\.?)\s*(n\.?\s*)?231|\b231/2001",
+    "231": r"(modell[oi]|d\.?\s?lgs\.?)\s*(n\.?\s*)?231|\b231/2001",
     "OdV": r"organismo\s+di\s+vigilanza|\bodv\b",
     "AI Act": r"ai\s+act",
     "NIS2": r"\bnis\s?2\b",
@@ -237,15 +237,22 @@ EDO_TITLE_STRONG = re.compile(
 EDO_TITLE_EXCLUDE = re.compile(
     r"junior|\bjr\b|\bintern\b|internship|stage\b|stagista|tirocin|graduate|neolaureat|"
     r"data\s*entry|data\s*engineer|software|developer|sviluppator|devops|"
-    r"sales|account\s*(manager|executive)|commerciale|"
     r"trainer|annotat|tutor|writer|teacher|docente|contabil|"
     r"\bsap\b|s/4\s*hana|\berp\b|migration|migrazione",
     re.I,
 )
 
 
+# Ruoli commerciali: esclusi SOLO se nel titolo non c'è niente di data/analytics.
+# "Sales Manager" fuori, "Sales Data & Analytics Manager" o "Sales Analytics Lead" dentro.
+EDO_SALES = re.compile(r"sales|account\s*(manager|executive)|commerciale|venditor", re.I)
+
+
 def edoardo_excluded(job: dict) -> str | None:
-    if EDO_TITLE_EXCLUDE.search(job["title"]):
+    title = job["title"]
+    if EDO_TITLE_EXCLUDE.search(title):
+        return "titolo escluso"
+    if EDO_SALES.search(title) and not EDO_TITLE_STRONG.search(title):
         return "titolo escluso"
     return None
 
