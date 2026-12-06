@@ -26,7 +26,7 @@ from profiles import KEEP_IN_BOILERPLATE, LOCATIONS, PROFILES
 # =====================================================================
 # CONFIG GENERALE
 # =====================================================================
-VERSION = "6.3 (tempo massimo per giro)"
+VERSION = "6.4 (no doppioni)"
 TIME_WINDOW_SEC = 7200          # offerte delle ultime 2h (con dedup copre i ritardi)
 SEARCH_PAUSE_SEC = (3, 5)       # pausa casuale tra una ricerca e l'altra (secondi)
 # Rotazione: ogni giro fa META' delle ricerche (alternando), quindi ogni ricerca gira
@@ -348,6 +348,16 @@ def save_state(state: dict) -> None:
 
 
 # ---------------------------------------------------------------- RUN
+PERSIST = {"state": None}
+
+
+def persist(seen: set) -> None:
+    """Scrive su disco lo stato con le offerte viste finora."""
+    if PERSIST["state"] is not None:
+        PERSIST["state"]["seen"] = list(seen)
+        save_state(PERSIST["state"])
+
+
 def run_profile(profile: dict, seen: set) -> tuple[int, int, dict]:
     """Ritorna (ricerche ok, ricerche totali, statistiche)."""
     name = profile["name"]
@@ -410,6 +420,10 @@ def run_profile(profile: dict, seen: set) -> tuple[int, int, dict]:
                 if not notify(profile, job, why, ai, chat_ids):
                     print(f"  invio fallito: {job['title']} — riprovo al prossimo giro")
                     continue
+                # salvo SUBITO che l'ho inviata: se il giro venisse interrotto
+                # (timeout, errore), il giro dopo non la rimanda
+                seen.add(key(job["id"]))
+                persist(seen)
                 time.sleep(3)  # Telegram: max ~20 messaggi/minuto per gruppo
                 reason = f"inviata (AI {ai['voto']}/5)" if ai else "inviata"
             else:
@@ -424,6 +438,7 @@ def run_profile(profile: dict, seen: set) -> tuple[int, int, dict]:
 def main() -> None:
     print(f"bot.py versione {VERSION}")
     state = load_state()
+    PERSIST["state"] = state
     # in pausa dopo un blocco di LinkedIn? allora esco subito senza fare richieste
     pause_left = state.get("pause_until", 0) - time.time()
     if pause_left > 0:
