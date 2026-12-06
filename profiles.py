@@ -277,4 +277,69 @@ EDOARDO = {
 }
 
 
-PROFILES = [ALICE, EDOARDO]
+# ===========================================================================
+# ANDREA — business/process analyst, supply chain/operations, ERP funzionale
+# Milano e provincia. Solo aziende (la consulenza la penalizza Haiku dal profilo).
+# Profilo volutamente compatto (poche ricerche) per non pesare su LinkedIn.
+# ===========================================================================
+ANDREA_KEYWORDS = [
+    "business analyst",
+    "process analyst",
+    "supply chain analyst",
+    "demand planner",
+    "S&OP",
+    "operations excellence",
+    "ERP specialist",
+    "functional analyst",
+    "analista funzionale",
+    "business process",
+]
+
+AND_TITLE_STRONG = re.compile(
+    r"business\s*(process\s*)?analy|process\s*(analy|improvement|excellence|owner|manag|engineer)|"
+    r"supply\s*chain|operations?\s*(analy|excellence|manag|specialist|planner)|"
+    r"demand\s*plan|s\s*&\s*op|\bs&op\b|planner|pianificat|"
+    r"\berp\b|infor\s*ln|functional\s*(analy|consult|specialist)|analista\s*(funzional|di\s*processo|business)|"
+    r"continuous\s*improvement|lean|logistic|logistica|procurement\s*analy|"
+    r"\bbpm\b|business\s*transformation|transformation\s*analy",
+    re.I,
+)
+AND_TITLE_EXCLUDE = re.compile(
+    r"junior|\bjr\b|\bintern\b|internship|stage\b|stagista|tirocin|neolaureat|graduate|"
+    r"developer|sviluppator|programmat|software\s*engineer|\babap\b|data\s*engineer|"
+    r"sales|commerciale|venditor|account\s*(manager|executive)|"
+    r"magazzinier|operator[ei]\s*(di\s*)?magazzino|carrellista|autista|driver|addett[oa]|"
+    r"tecnico\s*(manutent|installat)|elettricist|"
+    r"marketing\s*analy|financial\s*analy|credit\s*analy|security\s*analy|soc\s*analy",
+    re.I,
+)
+
+
+def andrea_excluded(job: dict) -> str | None:
+    if AND_TITLE_EXCLUDE.search(job["title"]):
+        return "titolo escluso"
+    return None
+
+
+def andrea_relevance(job: dict, desc: str) -> tuple[int, str]:
+    if AND_TITLE_STRONG.search(job["title"]):
+        return 3, "titolo"
+    return -10, ""
+
+
+ANDREA = {
+    "key": "andrea",
+    "name": "Andrea",
+    "emoji": "⚙️",
+    "searches": [(kw, "milano") for kw in ANDREA_KEYWORDS],
+    "extra_params": {},
+    "excluded": andrea_excluded,
+    "relevance": andrea_relevance,
+    "min_score": 3,
+    "profile_env": "PROFILO_ANDREA",
+    "chat_env": "TELEGRAM_CHAT_ID_ANDREA",
+    "own_chat_only": True,   # mai nel gruppo di Alice/Edoardo: se manca il suo chat ID, il profilo non gira
+}
+
+
+PROFILES = [ALICE, EDOARDO, ANDREA]
